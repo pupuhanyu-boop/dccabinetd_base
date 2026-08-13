@@ -217,14 +217,18 @@ QByteArray PowerSerialWorker::buildFrame(uint8_t dstAddr, uint8_t func, uint16_t
 
 // ======================== 电源模块主控服务实现 ========================
 PowerService::PowerService(QObject *parent) : QObject(parent) {
-    Logger::log("[电源模块] 初始化后台服务...", Logger::Info);
+    Logger::log("==================== 电源控制模块启动 ====================", Logger::Info);
+    Logger::log("[电源模块] 正在初始化电源控制服务...", Logger::Info);
+    
     instance = this;
     m_isBooting = true;
     m_startupDelayFinished = false;
     m_bootSequencePending = true;
 
+    Logger::log("[电源模块] 正在初始化4个电源槽位...", Logger::Info);
     for(int i=0; i<4; ++i) m_devices.append(PowerDeviceData());
 
+    Logger::log("[电源模块] 正在创建串口工作线程...", Logger::Info);
     m_workerThread = new QThread(this);
     m_worker = new PowerSerialWorker();
     m_worker->moveToThread(m_workerThread);
@@ -238,10 +242,12 @@ PowerService::PowerService(QObject *parent) : QObject(parent) {
     connect(m_worker, &PowerSerialWorker::portOpened, this, &PowerService::onWorkerPortOpened);
 
     m_workerThread->start();
+    Logger::log("[电源模块] ✅ 串口工作线程已启动", Logger::Info);
 
     m_reconnectTimer = new QTimer(this);
     connect(m_reconnectTimer, &QTimer::timeout, this, &PowerService::maintainSerialConnection);
     m_reconnectTimer->start(3000);
+    Logger::log("[电源模块] 串口重连检测定时器已启动 (间隔: 3000ms)", Logger::Info);
 
     m_pollTimer = new QTimer(this);
     connect(m_pollTimer, &QTimer::timeout, this, &PowerService::pollData);
@@ -249,24 +255,31 @@ PowerService::PowerService(QObject *parent) : QObject(parent) {
     m_maintenanceTimer = new QTimer(this);
     connect(m_maintenanceTimer, &QTimer::timeout, this, &PowerService::onMaintenanceTick);
     m_maintenanceTimer->start(60000);
+    Logger::log("[电源模块] 维护检测定时器已启动 (间隔: 60000ms)", Logger::Info);
 
     m_autoOnTimer = new QTimer(this);
     connect(m_autoOnTimer, &QTimer::timeout, this, &PowerService::onAutoPowerOnTick);
 
+    Logger::log("[电源模块] 正在从本地加载设备配置...", Logger::Info);
     loadFromLocal();
+    Logger::log(QString("[电源模块] 设备配置加载完成，已加载 %1 个设备").arg(m_devices.size()), Logger::Info);
+    
     syncWorkerState();
 
-    Logger::log("[电源模块] 开始系统级 5 秒倒计时...", Logger::Info);
+    Logger::log("[电源模块] 开始系统级 5 秒启动延时...", Logger::Info);
     m_bootDelayTimer = new QTimer(this);
     m_bootDelayTimer->setSingleShot(true);
     connect(m_bootDelayTimer, &QTimer::timeout, this, [this]() {
-        Logger::log("[电源模块] 程序启动 5 秒延时已到达！", Logger::Info);
+        Logger::log("[电源模块] ✅ 5秒启动延时已到达，开始自动开机序列", Logger::Info);
         m_startupDelayFinished = true;
         m_autoSlotIdx = 0;
         syncWorkerState();
         checkAndStartBootSequence();
     });
     m_bootDelayTimer->start(5000);
+    
+    Logger::log("[电源模块] 电源控制服务初始化完成！", Logger::Info);
+    Logger::log("==========================================================", Logger::Info);
 
     maintainSerialConnection();
 
@@ -275,11 +288,22 @@ PowerService::PowerService(QObject *parent) : QObject(parent) {
 }
 
 PowerService::~PowerService() {
+    Logger::log("==================== 电源控制模块关闭 ====================", Logger::Info);
+    Logger::log("[电源模块] 正在保存设备数据到本地...", Logger::Info);
+    saveToLocal();
+    Logger::log("[电源模块] 设备数据保存完成", Logger::Info);
+    
     if (instance == this) instance = nullptr;
+    
     if (m_workerThread) {
+        Logger::log("[电源模块] 正在停止串口工作线程...", Logger::Info);
         m_workerThread->quit();
         m_workerThread->wait();
+        Logger::log("[电源模块] ✅ 串口工作线程已安全停止", Logger::Info);
     }
+    
+    Logger::log("[电源模块] 电源控制服务已安全关闭", Logger::Info);
+    Logger::log("==========================================================", Logger::Info);
 }
 
 QSerialPort* PowerService::getSharedSerialPort() const {
@@ -494,51 +518,73 @@ void PowerService::removeDevice(int address)
 
 void PowerService::powerOnSlot(int address)
 {
-    if (address == -1) { // all
-        qDebug().noquote() << "✅ 正在向所有电源模块下发开机指令...";
+    Logger::log(QString("[电源模块] 收到开机指令，地址: %1").arg(address == -1 ? "全部" : QString::number(address)), Logger::Info);
+    
+    if (address == -1) {
+        Logger::log("[电源模块] 正在向所有电源模块下发开机指令...", Logger::Info);
         for (int i = 0; i < 4; ++i) {
-            if (m_devices[i].address != -1) powerOn(i);
+            if (m_devices[i].address != -1) {
+                powerOn(i);
+                Logger::log(QString("[电源模块] 已发送开机指令至槽位 %1 (地址: %2)").arg(i).arg(m_devices[i].address), Logger::Info);
+            }
         }
+        Logger::log("[电源模块] ✅ 所有电源模块开机指令发送完成", Logger::Info);
         return;
     }
 
     for (int i = 0; i < 4; ++i) {
         if (m_devices[i].address == address) {
             powerOn(i);
+            Logger::log(QString("[电源模块] ✅ 开机指令发送成功！地址: %1, 槽位: %2").arg(address).arg(i), Logger::Info);
             qDebug().noquote() << "✅ 成功: 已下发开机指令至电源 (地址:" << address << ")，并解除了人为关机限制。";
             return;
         }
     }
+    
+    Logger::log(QString("[电源模块] ❌ 开机失败：未找到地址为 %1 的电源设备").arg(address), Logger::Error);
     qDebug().noquote() << "❌ 错误: 未找到地址为" << address << "的电源设备。";
 }
 
 void PowerService::powerOffSlot(int address)
 {
-    if (address == -1) { // all
-        qDebug().noquote() << "✅ 正在向所有电源模块下发关机指令，并标记为人为关机不再自启...";
+    Logger::log(QString("[电源模块] 收到关机指令，地址: %1").arg(address == -1 ? "全部" : QString::number(address)), Logger::Info);
+    
+    if (address == -1) {
+        Logger::log("[电源模块] 正在向所有电源模块下发关机指令...", Logger::Info);
         for (int i = 0; i < 4; ++i) {
-            if (m_devices[i].address != -1) powerOff(i);
+            if (m_devices[i].address != -1) {
+                powerOff(i);
+                Logger::log(QString("[电源模块] 已发送关机指令至槽位 %1 (地址: %2)").arg(i).arg(m_devices[i].address), Logger::Info);
+            }
         }
+        Logger::log("[电源模块] ✅ 所有电源模块关机指令发送完成（已标记为人为关机，不再自启）", Logger::Info);
         return;
     }
 
     for (int i = 0; i < 4; ++i) {
         if (m_devices[i].address == address) {
             powerOff(i);
+            Logger::log(QString("[电源模块] ✅ 关机指令发送成功！地址: %1, 槽位: %2（已标记为人为关机）").arg(address).arg(i), Logger::Info);
             qDebug().noquote() << "✅ 成功: 已下发关机指令至电源 (地址:" << address << ")，已标记为人为关机。";
             return;
         }
     }
+    
+    Logger::log(QString("[电源模块] ❌ 关机失败：未找到地址为 %1 的电源设备").arg(address), Logger::Error);
     qDebug().noquote() << "❌ 错误: 未找到地址为" << address << "的电源设备。";
 }
 
 void PowerService::setPowerParams(int address, float v, float i)
 {
+    Logger::log(QString("[电源模块] 收到参数设置指令，地址: %1, 电压: %2V, 电流: %3A").arg(address).arg(v).arg(i), Logger::Info);
+    
     if (v < 50 || v > 750) {
+        Logger::log(QString("[电源模块] ❌ 参数设置失败：电压 %1V 超出有效范围 (50-750V)").arg(v), Logger::Error);
         qDebug().noquote() << "❌ 错误: 设定电压必须在 50 - 750 V 之间。";
         return;
     }
     if (i < 6 || i > 50) {
+        Logger::log(QString("[电源模块] ❌ 参数设置失败：电流 %1A 超出有效范围 (6-50A)").arg(i), Logger::Error);
         qDebug().noquote() << "❌ 错误: 设定电流必须在 6 - 50 A 之间。";
         return;
     }
@@ -550,15 +596,21 @@ void PowerService::setPowerParams(int address, float v, float i)
             dev.setI = QString::number(i, 'f', 1);
             dev.lastSettingsTime = QDateTime::currentDateTime();
 
+            Logger::log(QString("[电源模块] 正在保存参数设置到本地... 地址: %1").arg(address), Logger::Info);
             saveToLocal();
+            Logger::log(QString("[电源模块] 正在向硬件下发参数设置... 地址: %1, 电压: %2V, 电流: %3A").arg(address).arg(v).arg(i), Logger::Info);
             sendSettingsToHardware(dev.address, v, i);
+            
+            Logger::log(QString("[电源模块] 正在向云平台上报参数变更... 地址: %1").arg(address), Logger::Info);
             reportDeviceProperties(dev);
 
+            Logger::log(QString("[电源模块] ✅ 参数设置成功！地址: %1, 电压: %2V, 电流: %3A").arg(address).arg(v).arg(i), Logger::Info);
             qDebug().noquote() << "✅ 成功: 已保存并向电源 (地址:" << address << ") 下发最新设置: 电压" << dev.setV << "V, 电流" << dev.setI << "A。";
             return;
         }
     }
 
+    Logger::log(QString("[电源模块] ❌ 参数设置失败：未找到地址为 %1 的电源设备").arg(address), Logger::Error);
     qDebug().noquote() << "❌ 错误: 未找到地址为" << address << "的电源设备。";
 }
 

@@ -14,14 +14,12 @@ CloudManager* CloudManager::instance() {
 }
 
 CloudManager::CloudManager(QObject *parent) : QObject(parent) {
-    // =========================================================
-    // ⭐ 初始化云平台地址（已硬编码固定）
-    // =========================================================
-    m_host = "192.168.0.3";
+    Logger::log("==================== 云端通信管理模块启动 ====================", Logger::Info);
+    Logger::log("[云端管理] 正在初始化云端通信服务...", Logger::Info);
 
-    // =========================================================
-    // ⭐ 本地数据读取与格式校验机制
-    // =========================================================
+    Logger::log(QString("[云端管理] 云平台地址: %1:%2").arg(m_host).arg(m_port), Logger::Info);
+
+    Logger::log("[云端管理] 正在从本地加载设备身份信息...", Logger::Info);
     QSettings settings("HUAPU", "CloudAuth");
     m_username = settings.value("username", "").toString();
     m_model = settings.value("model", "").toString();
@@ -29,75 +27,68 @@ CloudManager::CloudManager(QObject *parent) : QObject(parent) {
     bool dataValid = true;
 
     if (m_username.isEmpty() || m_model.isEmpty()) {
-        dataValid = false; // 数据缺失
+        dataValid = false;
+        Logger::log("[云端管理] ⚠️ 本地身份数据缺失", Logger::Warning);
     } else {
-        // 校验 username：必须刚好7位，前5位大写字母，最后2位数字
         QRegularExpression userRegex("^[A-Z]{5}[0-9]{2}$");
         if (!userRegex.match(m_username).hasMatch()) {
             dataValid = false;
+            Logger::log(QString("[云端管理] ⚠️ 用户名格式错误: %1").arg(m_username), Logger::Warning);
         }
 
-        // 校验 model：必须刚好3位，以小写m开头，后面跟2位数字
         QRegularExpression modelRegex("^m[0-9]{2}$");
         if (!modelRegex.match(m_model).hasMatch()) {
             dataValid = false;
+            Logger::log(QString("[云端管理] ⚠️ 模型号格式错误: %1").arg(m_model), Logger::Warning);
         }
     }
 
-    // 如果数据缺失或格式冲突（检测到旧的错误数据），重新生成并覆盖保存
     if (!dataValid) {
-        Logger::log("[CloudManager] 本地身份数据为空或格式异常，正在重新生成...", Logger::Warning);
+        Logger::log("[云端管理] 正在重新生成设备身份信息...", Logger::Warning);
 
-        // 1. 生成 username: 5个大写字母 + 2个随机数字
         m_username = "";
         for (int i = 0; i < 5; ++i) {
             m_username += QChar('A' + QRandomGenerator::global()->bounded(26));
         }
-        // 保证2位数字，不足补0，例如 05, 99
         m_username += QString("%1").arg(QRandomGenerator::global()->bounded(100), 2, 10, QChar('0'));
 
-        // 2. 生成 model: 'm' + 2位数字 (如 m01, m99)
         m_model = QString("m%1").arg(QRandomGenerator::global()->bounded(100), 2, 10, QChar('0'));
 
-        // 保存至本地
         settings.setValue("username", m_username);
         settings.setValue("model", m_model);
         settings.sync();
 
-        Logger::log(QString("[CloudManager] 新身份生成完毕 -> User: %1, Model: %2").arg(m_username, m_model), Logger::Info);
+        Logger::log(QString("[云端管理] ✅ 新身份生成完成 -> 用户名: %1, 模型号: %2").arg(m_username, m_model), Logger::Info);
     } else {
-        Logger::log(QString("[CloudManager] 加载本地缓存身份 -> User: %1, Model: %2").arg(m_username, m_model), Logger::Info);
+        Logger::log(QString("[云端管理] ✅ 本地身份验证通过 -> 用户名: %1, 模型号: %2").arg(m_username, m_model), Logger::Info);
     }
 
-    // =========================================================
-    // ⭐ 生成 m_clientId 和 m_password
-    // =========================================================
     m_clientId = QString("%1_%2_%3").arg(m_gatewayPk, m_username, m_model);
 
     QString productSecret = "4df1e821bacc4b098cb3026c26668649";
     QString rawPassword = productSecret + m_clientId;
     m_password = QString(QCryptographicHash::hash(rawPassword.toUtf8(), QCryptographicHash::Md5).toHex());
 
+    Logger::log(QString("[云端管理] 客户端ID: %1").arg(m_clientId), Logger::Info);
 
-    // =========================================================
-    // ⭐ MQTT 客户端配置
-    // =========================================================
+    Logger::log("[云端管理] 正在配置MQTT客户端...", Logger::Info);
     m_mqttClient = new QMqttClient(this);
     m_mqttClient->setHostname(m_host);
     m_mqttClient->setPort(m_port);
     m_mqttClient->setClientId(m_clientId);
     m_mqttClient->setUsername(m_username);
     m_mqttClient->setPassword(m_password);
+    Logger::log("[云端管理] ✅ MQTT客户端配置完成", Logger::Info);
 
-    // 断线重连定时器 (5秒重试一次)
     m_reconnectTimer = new QTimer(this);
     m_reconnectTimer->setInterval(5000);
     connect(m_reconnectTimer, &QTimer::timeout, this, &CloudManager::onReconnectTimeout);
+    Logger::log("[云端管理] 断线重连定时器已配置 (间隔: 5000ms)", Logger::Info);
 
-    // 网关心跳定时器 (60秒上报一次在线状态)
     m_heartbeatTimer = new QTimer(this);
     m_heartbeatTimer->setInterval(60000);
     connect(m_heartbeatTimer, &QTimer::timeout, this, &CloudManager::onHeartbeatTimeout);
+    Logger::log("[云端管理] 心跳定时器已配置 (间隔: 60000ms)", Logger::Info);
 
     // 子设备分批注册定时器 (每 50 毫秒执行一次注册)
     m_registerTimer = new QTimer(this);
@@ -111,46 +102,45 @@ CloudManager::CloudManager(QObject *parent) : QObject(parent) {
 }
 
 CloudManager::~CloudManager() {
+    Logger::log("==================== 云端通信管理模块关闭 ====================", Logger::Info);
     if (m_mqttClient->state() == QMqttClient::Connected) {
+        Logger::log("[云端管理] 正在断开云平台连接...", Logger::Info);
         m_mqttClient->disconnectFromHost();
+        Logger::log("[云端管理] ✅ 云平台连接已断开", Logger::Info);
     }
+    Logger::log("[云端管理] 云端通信管理服务已安全关闭", Logger::Info);
+    Logger::log("==========================================================", Logger::Info);
 }
 
 void CloudManager::startConnection() {
     if (m_host.isEmpty()) {
-        Logger::log("[CloudManager] 云平台地址为空，已跳过云平台连接。", Logger::Info);
+        Logger::log("[云端管理] ⚠️ 云平台地址为空，跳过连接", Logger::Warning);
         return;
     }
 
-    Logger::log(QString("[CloudManager] 正在连接云平台 -> IP: %1, Port: %2, ClientID: %3, Username: %4, Password: %5")
-                    .arg(m_mqttClient->hostname())
-                    .arg(m_mqttClient->port())
-                    .arg(m_clientId)
-                    .arg(m_username)
-                    .arg(m_password), Logger::Info);
+    Logger::log(QString("[云端管理] 正在连接云平台... 地址: %1:%2").arg(m_host).arg(m_port), Logger::Info);
+    Logger::log(QString("[云端管理] 连接参数 -> 客户端ID: %1, 用户名: %2").arg(m_clientId).arg(m_username), Logger::Info);
 
     m_mqttClient->connectToHost();
 }
 
-// 【修改】：屏蔽地址动态更新功能，强制使用固定 IP
 void CloudManager::updateCloudHost(const QString &newHost) {
     Q_UNUSED(newHost);
-    Logger::log("[CloudManager] 云平台地址已硬编码为 192.168.1.105，忽略外部的地址更新请求。", Logger::Info);
-    // 保持现有的连接不受影响即可
+    Logger::log("[云端管理] 云平台地址已固定，忽略外部更新请求", Logger::Info);
 }
 
 void CloudManager::onConnected() {
-    Logger::log("[CloudManager] ✅ 成功连接到云平台！", Logger::Info);
+    Logger::log("[云端管理] ✅ 云平台连接成功！", Logger::Info);
     m_reconnectTimer->stop();
 
-    // ========================================================
-    // ⭐ 订阅云平台的下行通道
-    // ========================================================
+    Logger::log("[云端管理] 正在订阅云平台下行通道...", Logger::Info);
     QString subTopicC = QString("/sys/%1/%2/c/#").arg(m_gatewayPk, m_username);
     m_mqttClient->subscribe(QMqttTopicFilter(subTopicC));
+    Logger::log(QString("[云端管理] 已订阅主题: %1").arg(subTopicC), Logger::Info);
 
     QString subTopicS = QString("/sys/%1/%2/s/#").arg(m_gatewayPk, m_username);
     m_mqttClient->subscribe(QMqttTopicFilter(subTopicS));
+    Logger::log(QString("[云端管理] 已订阅主题: %1").arg(subTopicS), Logger::Info);
 
     // 初始化并激活子设备管理器
     SubDeviceManager::instance()->init(m_mqttClient, m_gatewayPk, m_username);
@@ -309,21 +299,36 @@ void CloudManager::onConnected() {
 }
 
 void CloudManager::onDisconnected() {
-    Logger::log("[CloudManager] ❌ 与云平台的连接已断开，准备重连...", Logger::Warning);
+    Logger::log("[云端管理] ❌ 云平台连接已断开！", Logger::Error);
+    Logger::log("[云端管理] 正在停止心跳和注册定时器...", Logger::Info);
 
-    // 停止正在进行的各种定时操作，并清空注册队列防止断网时继续发包
     m_heartbeatTimer->stop();
     m_registerTimer->stop();
     m_registerQueue.clear();
+    Logger::log("[云端管理] ✅ 已停止所有定时器并清空注册队列", Logger::Info);
 
     if (!m_host.isEmpty() && !m_reconnectTimer->isActive()) {
         m_reconnectTimer->start();
+        Logger::log("[云端管理] 已启动断线重连定时器，5秒后尝试重连...", Logger::Info);
     }
 }
 
 void CloudManager::onErrorChanged(QMqttClient::ClientError error) {
     if (error != QMqttClient::NoError) {
-        Logger::log(QString("[CloudManager] MQTT 发生错误，错误码: %1").arg(static_cast<int>(error)), Logger::Error);
+        QString errorDesc;
+        switch (error) {
+            case QMqttClient::InvalidProtocolVersion: errorDesc = "协议版本无效"; break;
+            case QMqttClient::IdRejected: errorDesc = "客户端ID被拒绝"; break;
+            case QMqttClient::ServerUnavailable: errorDesc = "服务器不可用"; break;
+            case QMqttClient::BadUsernameOrPassword: errorDesc = "用户名或密码错误"; break;
+            case QMqttClient::NotAuthorized: errorDesc = "未授权"; break;
+            case QMqttClient::TransportInvalid: errorDesc = "传输层无效"; break;
+            case QMqttClient::ProtocolViolation: errorDesc = "协议违规"; break;
+            case QMqttClient::UnknownError: errorDesc = "未知错误"; break;
+            case QMqttClient::Mqtt5SpecificError: errorDesc = "MQTT5特定错误"; break;
+            default: errorDesc = QString("错误码: %1").arg(static_cast<int>(error)); break;
+        }
+        Logger::log(QString("[云端管理] ❌ MQTT连接错误: %1").arg(errorDesc), Logger::Error);
     }
 }
 
@@ -334,17 +339,18 @@ void CloudManager::onReconnectTimeout() {
     }
 
     if (m_mqttClient->state() == QMqttClient::Disconnected) {
-        Logger::log("[CloudManager] 尝试重新连接云平台...", Logger::Info);
+        Logger::log("[云端管理] 正在尝试重新连接云平台...", Logger::Info);
         m_mqttClient->connectToHost();
     }
 }
 
 void CloudManager::onHeartbeatTimeout() {
     if (m_mqttClient->state() == QMqttClient::Connected) {
+        Logger::log("[云端管理] 发送网关心跳包...", Logger::Info);
         QJsonObject props;
         props["online"] = true;
-        // 统一使用 m_username 作为网关 DN 汇报心跳
         SubDeviceManager::instance()->postPropertyEvent(m_username, "gateway", props);
+        Logger::log("[云端管理] ✅ 网关心跳包发送完成", Logger::Info);
     }
 }
 

@@ -78,8 +78,12 @@ private:
 SingleLightControl::SingleLightControl(ModuleId moduleId, QObject *parent)
     : QObject(parent), m_moduleId(moduleId) {
 
+    Logger::log(QString("==================== 单灯控制模块 %1 启动 ====================").arg(m_moduleId), Logger::Info);
+    Logger::log(QString("[单灯控制 %1] 正在初始化单灯控制服务...").arg(m_moduleId), Logger::Info);
+
     m_settings = new QSettings("SmartCabinet", QString("SingleLightControl_%1").arg(m_moduleId), this);
     m_serial = new QSerialPort(this);
+    Logger::log(QString("[单灯控制 %1] 配置管理器和串口对象已创建").arg(m_moduleId), Logger::Info);
 
     connect(m_serial, &QSerialPort::readyRead, this, &SingleLightControl::onReadyRead);
 
@@ -92,6 +96,7 @@ SingleLightControl::SingleLightControl(ModuleId moduleId, QObject *parent)
     QTimer *saveTimer = new QTimer(this);
     connect(saveTimer, &QTimer::timeout, this, &SingleLightControl::doSaveSettings);
     saveTimer->start(5000);
+    Logger::log(QString("[单灯控制 %1] 自动保存定时器已启动 (间隔: 5000ms)").arg(m_moduleId), Logger::Info);
 
     QTimer *fullReportTimer = new QTimer(this);
     connect(fullReportTimer, &QTimer::timeout, this, [this]() {
@@ -99,33 +104,51 @@ SingleLightControl::SingleLightControl(ModuleId moduleId, QObject *parent)
         for (int j = 0; j < m_deviceList.size(); ++j) reportDeviceToCloud(m_deviceList[j]);
     });
     fullReportTimer->start(10 * 60 * 1000);
+    Logger::log(QString("[单灯控制 %1] 全量上报定时器已启动 (间隔: 10分钟)").arg(m_moduleId), Logger::Info);
 
     m_queueTimer = new QTimer(this);
     connect(m_queueTimer, &QTimer::timeout, this, &SingleLightControl::processQueue);
     m_queueTimer->start(50);
+    Logger::log(QString("[单灯控制 %1] 任务队列处理定时器已启动 (间隔: 50ms)").arg(m_moduleId), Logger::Info);
 
     connect(SubDeviceManager::instance(), &SubDeviceManager::propertySetRequested,
             this, &SingleLightControl::onPropertySetRequested);
     connect(CloudManager::instance(), &CloudManager::cloudReconnected,
             this, &SingleLightControl::onCloudReconnected);
 
+    Logger::log(QString("[单灯控制 %1] 正在从本地加载设备配置...").arg(m_moduleId), Logger::Info);
     loadSettings();
+    Logger::log(QString("[单灯控制 %1] 设备配置加载完成，当前设备数量: %2").arg(m_moduleId).arg(m_deviceList.size()), Logger::Info);
+    
     maintainSerialConnection();
     m_reconnectTimer->start(3000);
     m_pollTimer->start(3000);
+    Logger::log(QString("[单灯控制 %1] 串口重连和轮询定时器已启动").arg(m_moduleId), Logger::Info);
 
     QTimer::singleShot(5000, this, [this]() {
+        Logger::log(QString("[单灯控制 %1] 启动后5秒延迟检查，正在验证所有设备状态...").arg(m_moduleId), Logger::Info);
         for (int i = 0; i < m_deviceList.size(); ++i) {
             checkStatusWithRetry(m_deviceList[i].id);
         }
     });
+    
+    Logger::log(QString("[单灯控制 %1] 单灯控制服务初始化完成！").arg(m_moduleId), Logger::Info);
+    Logger::log("==========================================================", Logger::Info);
 }
 
 SingleLightControl::~SingleLightControl() {
+    Logger::log(QString("==================== 单灯控制模块 %1 关闭 ====================").arg(m_moduleId), Logger::Info);
+    Logger::log(QString("[单灯控制 %1] 正在保存设备数据到本地...").arg(m_moduleId), Logger::Info);
     doSaveSettings();
+    Logger::log(QString("[单灯控制 %1] 设备数据保存完成").arg(m_moduleId), Logger::Info);
+    
     if (m_serial && m_serial->isOpen()) {
+        Logger::log(QString("[单灯控制 %1] 关闭串口: %2").arg(m_moduleId).arg(m_serial->portName()), Logger::Info);
         m_serial->close();
     }
+    
+    Logger::log(QString("[单灯控制 %1] 单灯控制服务已安全关闭").arg(m_moduleId), Logger::Info);
+    Logger::log("==========================================================", Logger::Info);
 }
 
 QSerialPort* SingleLightControl::getSharedSerialPort() const {

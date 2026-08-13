@@ -21,46 +21,70 @@ MeterService::MeterService(SerialConfigManager *configMgr, QObject *parent)
 
     instance = this;
 
+    Logger::log("==================== 电表监控模块启动 ====================", Logger::Info);
+    Logger::log("[电表模块] 正在初始化电表监控服务...", Logger::Info);
+
     if (configMgr) {
         m_configMgr = configMgr;
+        Logger::log("[电表模块] 使用外部配置管理器", Logger::Info);
     } else {
         m_configMgr = new SerialConfigManager(this);
+        Logger::log("[电表模块] 创建内部配置管理器", Logger::Info);
     }
 
     m_serial = qApp->findChild<QSerialPort*>("GlobalSharedRS485Port");
     if (!m_serial) {
         m_serial = new QSerialPort(qApp);
         m_serial->setObjectName("GlobalSharedRS485Port");
+        Logger::log("[电表模块] 创建新的共享串口对象: GlobalSharedRS485Port", Logger::Info);
+    } else {
+        Logger::log("[电表模块] 复用已存在的共享串口对象", Logger::Info);
     }
 
-    // 1. 加载本地设备
+    Logger::log("[电表模块] 正在从本地加载设备列表...", Logger::Info);
     loadDevices();
+    Logger::log(QString("[电表模块] 设备加载完成，当前设备数量: %1").arg(m_devices.size()), Logger::Info);
 
-    // 2. 启动串口状态检测定时器
     m_serialTimer = new QTimer(this);
     connect(m_serialTimer, &QTimer::timeout, this, &MeterService::onCheckSerialStatus);
     m_serialTimer->start(3000);
+    Logger::log("[电表模块] 串口状态检测定时器已启动 (间隔: 3000ms)", Logger::Info);
 
-    // 3. 启动设备轮询定时器
     m_pollTimer = new QTimer(this);
     connect(m_pollTimer, &QTimer::timeout, this, &MeterService::onPollTimerTick);
     m_pollTimer->start(50);
+    Logger::log("[电表模块] 设备轮询定时器已启动 (间隔: 50ms)", Logger::Info);
 
-    // 4. 绑定各类信号槽
     connect(m_serial, &QSerialPort::readyRead, this, &MeterService::onReadSerialData);
     connect(SubDeviceManager::instance(), &SubDeviceManager::propertySetRequested, this, &MeterService::onPropertySetRequested);
     connect(CloudManager::instance(), &CloudManager::cloudReconnected, this, &MeterService::onCloudReconnected);
+    Logger::log("[电表模块] 信号槽连接完成", Logger::Info);
 
     onCheckSerialStatus();
+    Logger::log("[电表模块] 电表监控服务初始化完成！", Logger::Info);
+    Logger::log("==========================================================", Logger::Info);
 }
 
 MeterService::~MeterService() {
+    Logger::log("==================== 电表监控模块关闭 ====================", Logger::Info);
+    Logger::log("[电表模块] 正在保存设备数据到本地...", Logger::Info);
+    saveDevices();
+    Logger::log("[电表模块] 设备数据保存完成", Logger::Info);
+    
     if (instance == this) {
         instance = nullptr;
     }
+    
     if (m_serial) {
         disconnect(m_serial, &QSerialPort::readyRead, this, &MeterService::onReadSerialData);
+        if (m_serial->isOpen()) {
+            Logger::log(QString("[电表模块] 关闭串口: %1").arg(m_serial->portName()), Logger::Info);
+            m_serial->close();
+        }
     }
+    
+    Logger::log("[电表模块] 电表监控服务已安全关闭", Logger::Info);
+    Logger::log("==========================================================", Logger::Info);
 }
 
 QSerialPort* MeterService::getSharedSerialPort() const {
@@ -193,19 +217,24 @@ void MeterService::showDeviceList()
 
 void MeterService::addDevice(int addr)
 {
+    Logger::log(QString("[电表模块] 收到添加设备请求，地址: %1").arg(addr), Logger::Info);
+    
     if (addr < 0 || addr > 255) {
+        Logger::log(QString("[电表模块] ❌ 添加失败：地址 %1 超出有效范围 (0-255)").arg(addr), Logger::Error);
         qDebug().noquote() << "❌ 错误: 电表地址范围必须在 0-255 之间。";
         return;
     }
 
     for (const auto &d : std::as_const(m_devices)) {
         if (d.address == addr) {
+            Logger::log(QString("[电表模块] ❌ 添加失败：地址 %1 的电表已存在").arg(addr), Logger::Warning);
             qDebug().noquote() << "❌ 错误: 地址为" << addr << "的电表已存在。";
             return;
         }
     }
 
     if (m_devices.size() >= 4) {
+        Logger::log(QString("[电表模块] ❌ 添加失败：设备数量已达上限 (4个)").arg(addr), Logger::Warning);
         qDebug().noquote() << "❌ 错误: 最多只允许添加 4 个电表设备。";
         return;
     }
@@ -217,18 +246,24 @@ void MeterService::addDevice(int addr)
     m_devices.append(newDev);
 
     saveDevices();
+    Logger::log(QString("[电表模块] ✅ 设备添加成功！地址: %1, ID: %2, 当前设备总数: %3")
+                    .arg(addr).arg(newDev.id).arg(m_devices.size()), Logger::Info);
 
-    // 触发立刻轮询
+    Logger::log(QString("[电表模块] 正在触发立即轮询读取设备数据..."), Logger::Info);
     refreshMeter(addr);
 
+    Logger::log(QString("[电表模块] 正在向云平台注册子设备: %1").arg(newDev.id), Logger::Info);
     SubDeviceManager::instance()->registerSubDevice(newDev.id, "homeEnergy");
     reportDeviceToCloud(newDev);
+    Logger::log(QString("[电表模块] 子设备注册完成，已上报初始数据"), Logger::Info);
 
     qDebug().noquote() << "✅ 成功: 已添加电表设备 (物理地址:" << addr << "ID:" << newDev.id << ")";
 }
 
 void MeterService::removeDevice(int addr)
 {
+    Logger::log(QString("[电表模块] 收到删除设备请求，地址: %1").arg(addr), Logger::Info);
+    
     QString devIdToRemove;
     for (int i = 0; i < m_devices.size(); ++i) {
         if (m_devices[i].address == addr) {
@@ -239,13 +274,17 @@ void MeterService::removeDevice(int addr)
     }
 
     if (devIdToRemove.isEmpty()) {
+        Logger::log(QString("[电表模块] ❌ 删除失败：未找到地址为 %1 的设备").arg(addr), Logger::Error);
         qDebug().noquote() << "❌ 错误: 未找到地址为" << addr << "的电表设备。";
         return;
     }
 
+    Logger::log(QString("[电表模块] 正在向云平台注销子设备: %1").arg(devIdToRemove), Logger::Info);
     SubDeviceManager::instance()->deregisterSubDevice(devIdToRemove);
     saveDevices();
-
+    
+    Logger::log(QString("[电表模块] ✅ 设备删除成功！地址: %1, 剩余设备数: %2")
+                    .arg(addr).arg(m_devices.size()), Logger::Info);
     qDebug().noquote() << "✅ 成功: 已移除电表设备 (物理地址:" << addr << ")";
 }
 
@@ -310,18 +349,22 @@ void MeterService::clearMeter(int addr)
 // ⭐ 新增：刷新指定电表实现
 void MeterService::refreshMeter(int addr)
 {
+    Logger::log(QString("[电表模块] 收到刷新设备数据请求，地址: %1").arg(addr), Logger::Info);
+    
     bool found = false;
     for (int i = 0; i < m_devices.size(); ++i) {
         if (m_devices[i].address == addr) {
-            m_pollDeviceIdx = i; // 将轮询指针强制指向这个设备
-            m_pollStep = 0;      // 从第0条指令开始读
-            this->setProperty("forcePoll", true); // 立刻跳过冷却时间
+            m_pollDeviceIdx = i;
+            m_pollStep = 0;
+            this->setProperty("forcePoll", true);
             found = true;
+            Logger::log(QString("[电表模块] ✅ 已触发立即轮询，设备索引: %1, 地址: %2").arg(i).arg(addr), Logger::Info);
             break;
         }
     }
 
     if (!found) {
+        Logger::log(QString("[电表模块] ❌ 刷新失败：未找到地址为 %1 的设备").arg(addr), Logger::Error);
         qDebug().noquote() << "❌ 错误: 未找到地址为" << addr << "的电表设备。";
         return;
     }
@@ -342,7 +385,12 @@ void MeterService::onCloudReconnected() {
 }
 
 void MeterService::reportDeviceToCloud(const MeterDevice &dev) {
-    if (dev.id.isEmpty()) return;
+    if (dev.id.isEmpty()) {
+        Logger::log("[电表模块] ⚠️ 设备ID为空，跳过云端上报", Logger::Warning);
+        return;
+    }
+
+    Logger::log(QString("[电表模块] 正在上报设备数据到云平台，设备ID: %1, 地址: %2").arg(dev.id).arg(dev.address), Logger::Info);
 
     auto formatJson = [](double v, int prec) -> double {
         if (v < 0) return 0.0;
@@ -350,7 +398,6 @@ void MeterService::reportDeviceToCloud(const MeterDevice &dev) {
         return std::round(v * factor) / factor;
     };
 
-    // 已移除倍率参与计算
     QJsonObject props;
     props["pwr"]  = formatJson(dev.totalActivePower, 0);
     props["apwr"] = formatJson(dev.totalApparentPower, 0);
@@ -370,7 +417,13 @@ void MeterService::reportDeviceToCloud(const MeterDevice &dev) {
     props["cos"]  = formatJson(dev.totalPowerFactor, 2);
     props["last_report_time"] = dev.lastReportTime;
 
+    Logger::log(QString("[电表模块] 上报数据详情 - 总功率: %1 W, A相电压: %2 V, A相电流: %3 A")
+                    .arg(props["pwr"].toDouble())
+                    .arg(props["ua"].toDouble())
+                    .arg(props["ia"].toDouble()), Logger::Info);
+
     SubDeviceManager::instance()->postPropertyEvent(dev.id, "homeEnergy", props);
+    Logger::log(QString("[电表模块] ✅ 设备数据上报完成，设备ID: %1").arg(dev.id), Logger::Info);
 }
 
 void MeterService::onPropertySetRequested(const QString &productKey, const QString &deviceName, const QJsonObject &params, const QString &msgId) {
@@ -397,13 +450,18 @@ void MeterService::onPropertySetRequested(const QString &productKey, const QStri
 // 串口底层与Modbus协议
 // ==========================================
 void MeterService::onCheckSerialStatus() {
-    if (!m_configMgr) return;
+    if (!m_configMgr) {
+        Logger::log("[电表模块] ⚠️ 配置管理器未初始化，跳过串口状态检测", Logger::Warning);
+        return;
+    }
+    
     QVariantMap cfg = m_configMgr->loadConfig("meter");
 
     if (!cfg.contains("port") || cfg["port"].toString().isEmpty()) {
         if (m_serial->isOpen()) {
+            QString oldPort = m_serial->portName();
             m_serial->close();
-            Logger::log("[电表模块] 检测到配置无端口，已关闭共享串口。", Logger::Info);
+            Logger::log(QString("[电表模块] 检测到配置无端口，已关闭共享串口: %1").arg(oldPort), Logger::Warning);
         }
         return;
     }
@@ -412,7 +470,6 @@ void MeterService::onCheckSerialStatus() {
     int baud = cfg["baud"].toInt();
     int dataBits = cfg["data"].toInt();
 
-    // 兼容之前配置工具中的 parity (none, even, odd) 或老配置的数字
     int parityIdx = 0;
     QString parityStr = cfg["parity"].toString().toLower();
     if (parityStr == "even" || parityStr == "1") parityIdx = 1;
@@ -423,14 +480,20 @@ void MeterService::onCheckSerialStatus() {
     bool needsReopen = false;
     if (m_serial->isOpen()) {
         if (m_serial->portName() != portName || m_serial->baudRate() != baud) {
+            QString oldPort = m_serial->portName();
             m_serial->close();
             needsReopen = true;
+            Logger::log(QString("[电表模块] 串口配置已变更，关闭旧串口: %1").arg(oldPort), Logger::Info);
         }
     } else {
         needsReopen = true;
     }
 
     if (needsReopen) {
+        Logger::log(QString("[电表模块] 正在打开串口: %1 (波特率: %2, 数据位: %3, 停止位: %4, 校验: %5)")
+                        .arg(portName).arg(baud).arg(dataBits).arg(stopBits)
+                        .arg(parityIdx == 0 ? "无" : (parityIdx == 1 ? "偶校验" : "奇校验")), Logger::Info);
+        
         m_serial->setPortName(portName);
         m_serial->setBaudRate(baud);
         m_serial->setDataBits(dataBits == 7 ? QSerialPort::Data7 : QSerialPort::Data8);
@@ -438,9 +501,10 @@ void MeterService::onCheckSerialStatus() {
         m_serial->setStopBits(stopBits == 2 ? QSerialPort::TwoStop : QSerialPort::OneStop);
 
         if (m_serial->open(QIODevice::ReadWrite)) {
-            Logger::log(QString("[电表模块] 共享串口 %1 成功打开！(波特率: %2)").arg(portName).arg(baud), Logger::Info);
+            Logger::log(QString("[电表模块] ✅ 串口打开成功！端口: %1, 波特率: %2").arg(portName).arg(baud), Logger::Info);
         } else {
-            Logger::log(QString("[电表模块] 共享串口 %1 打开失败！原因: %2").arg(portName).arg(m_serial->errorString()), Logger::Error);
+            Logger::log(QString("[电表模块] ❌ 串口打开失败！端口: %1, 错误原因: %2")
+                            .arg(portName).arg(m_serial->errorString()), Logger::Error);
         }
     }
 }
@@ -546,10 +610,14 @@ void MeterService::processResponse(const QByteArray &packet) {
     for (auto &dev : m_devices) {
         if (dev.address == addr) { targetDev = &dev; break; }
     }
-    if (!targetDev) return;
+    if (!targetDev) {
+        Logger::log(QString("[电表模块] ⚠️ 收到未知地址 %1 的回复，忽略处理").arg(addr), Logger::Warning);
+        return;
+    }
 
     if (func == 0x10) {
         targetDev->totalActiveEnergy = 0;
+        Logger::log(QString("[电表模块] ✅ 电表清零成功，地址: %1").arg(addr), Logger::Info);
         return;
     }
 
@@ -590,11 +658,24 @@ void MeterService::processResponse(const QByteArray &packet) {
             targetDev->failCount = 0;
             targetDev->isAlarm = false;
 
+            Logger::log(QString("[电表模块] ✅ 数据解析成功！地址: %1 | A相: %2V/%3A | B相: %4V/%5A | C相: %6V/%7A | 总功率: %8W")
+                            .arg(addr)
+                            .arg(targetDev->voltageA, 0, 'f', 1)
+                            .arg(targetDev->currentA, 0, 'f', 2)
+                            .arg(targetDev->voltageB, 0, 'f', 1)
+                            .arg(targetDev->currentB, 0, 'f', 2)
+                            .arg(targetDev->voltageC, 0, 'f', 1)
+                            .arg(targetDev->currentC, 0, 'f', 2)
+                            .arg(targetDev->totalActivePower, 0, 'f', 0), Logger::Info);
+
         } else if (byteCount == 0x04 && packet.size() >= 9) {
             targetDev->totalActiveEnergy = getU32(0) * 0.01;
             targetDev->lastReportTime = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
             targetDev->failCount = 0;
             targetDev->isAlarm = false;
+            
+            Logger::log(QString("[电表模块] ✅ 电能数据更新！地址: %1 | 总电能: %2 kWh")
+                            .arg(addr).arg(targetDev->totalActiveEnergy, 0, 'f', 2), Logger::Info);
         }
     }
 }
