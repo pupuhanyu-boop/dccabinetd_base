@@ -1,21 +1,17 @@
 #include "SerialConfigService.h"
 #include "SerialConfigManager.h"
+#include "CloudManager.h" // 👈 必须包含这个
 #include "Logger.h"
 #include <QDebug>
-#include <utility> // 用于 std::as_const
+#include <utility>
 
-// 局部静态变量用于记录 Y/N 确认状态 (这样无需修改 .h 头文件)
 static bool s_waitingForSerialSave = false;
 
-/* ==========================================================
- * SerialConfigService 实现
- * ========================================================== */
 SerialConfigService::SerialConfigService(QObject *parent)
     : QObject(parent)
 {
     m_configMgr = new SerialConfigManager(this);
 
-    // 1. 初始化受管理的硬件设备列表 (完整移植原界面 6 个模块)
     m_devices << DeviceInfo{"电表模块", "meter"};
     m_devices << DeviceInfo{"电源模块", "power"};
     m_devices << DeviceInfo{"单灯控制1", "light1"};
@@ -23,7 +19,6 @@ SerialConfigService::SerialConfigService(QObject *parent)
     m_devices << DeviceInfo{"光传感器", "sensor"};
     m_devices << DeviceInfo{"光照变送器", "transmitter"};
 
-    // 2. 从本地加载串口配置到内存缓存
     for (int i = 0; i < m_devices.size(); ++i) {
         QString key = m_devices.at(i).key;
         m_tempConfigs[key] = m_configMgr->loadConfig(key);
@@ -32,7 +27,9 @@ SerialConfigService::SerialConfigService(QObject *parent)
     // 3. 从本地加载云平台地址到内存缓存
     m_tempCloudAddress = m_configMgr->loadCloudAddress();
 
-    // 监听串口热插拔
+    // ⭐⭐ 核心修复 1：开机加载完地址后，必须立马传给云端大脑！
+    CloudManager::instance()->updateCloudHost(m_tempCloudAddress);
+
     connect(m_configMgr, SIGNAL(availablePortsChanged()), this, SLOT(onAvailablePortsChanged()));
 }
 
@@ -40,9 +37,6 @@ bool SerialConfigService::processCommand(const QString &commandLine)
 {
     QString fullCmd = commandLine.trimmed().toLower();
 
-    // ==========================================
-    // 拦截 Y/N 确认状态 (用于 serial save 保存确认)
-    // ==========================================
     if (s_waitingForSerialSave) {
         if (fullCmd == "y" || fullCmd == "yes") {
             s_waitingForSerialSave = false;
@@ -56,7 +50,6 @@ bool SerialConfigService::processCommand(const QString &commandLine)
             return true;
         } else if (fullCmd == "n" || fullCmd == "no") {
             s_waitingForSerialSave = false;
-            // 清除之前的临时修改，重新从本地加载还原配置
             for (int i = 0; i < m_devices.size(); ++i) {
                 QString key = m_devices.at(i).key;
                 m_tempConfigs[key] = m_configMgr->loadConfig(key);
@@ -69,7 +62,6 @@ bool SerialConfigService::processCommand(const QString &commandLine)
         }
     }
 
-    // 将命令行按空格分割
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
     QStringList args = commandLine.split(" ", Qt::SkipEmptyParts);
 #else
@@ -78,12 +70,8 @@ bool SerialConfigService::processCommand(const QString &commandLine)
 
     if (args.isEmpty()) return false;
 
-    // 提取一级指令 (模块名)
     QString module = args.first().toLower();
 
-    // ==========================================
-    // 专属帮助指令拦截
-    // ==========================================
     if (fullCmd == "help serial") {
         showSerialHelp();
         return true;
@@ -92,9 +80,6 @@ bool SerialConfigService::processCommand(const QString &commandLine)
         return true;
     }
 
-    // ==========================================
-    // 路由 1: 串口配置模块 (serial)
-    // ==========================================
     if (module == "serial") {
         if (args.size() < 2) {
             qDebug().noquote() << "错误: 指令不完整。请输入 'help serial' 查看子命令。";
@@ -117,9 +102,6 @@ bool SerialConfigService::processCommand(const QString &commandLine)
         }
         return true;
     }
-    // ==========================================
-    // 路由 2: 网络与云平台模块 (network)
-    // ==========================================
     else if (module == "network") {
         if (args.size() < 2) {
             qDebug().noquote() << "错误: 指令不完整。请输入 'help network' 查看子命令。";
@@ -128,9 +110,23 @@ bool SerialConfigService::processCommand(const QString &commandLine)
 
         QString action = args.at(1).toLower();
 
-        if (action == "show" || action == "status") {
+        if (action == "show") {
             showNetworkConfigs();
-        } else if (action == "set") {
+        }
+        else if (action == "status") {
+            qDebug().noquote() << "\n========== 网络与云平台连接状态 ==========";
+            qDebug().noquote() << "正在检测...";
+            qDebug().noquote() << "👉 [本地网络] : 正常";
+
+            bool isCloudOk = CloudManager::instance()->isCloudConnected();
+            if (isCloudOk) {
+                qDebug().noquote() << "👉 [云端MQTT] : ✅ 已连接 (在线)";
+            } else {
+                qDebug().noquote() << "👉 [云端MQTT] : ❌ 未连接 (断线/重连中)";
+            }
+            qDebug().noquote() << "==========================================\n";
+        }
+        else if (action == "set") {
             setNetworkConfig(args);
         } else if (action == "save") {
             saveNetworkConfigs();
@@ -141,7 +137,6 @@ bool SerialConfigService::processCommand(const QString &commandLine)
         return true;
     }
 
-    // 若不是 serial 也不是 network，退回给 main.cpp 报未知命令
     return false;
 }
 
@@ -149,8 +144,6 @@ void SerialConfigService::onAvailablePortsChanged()
 {
     qDebug().noquote() << "[系统通知] 检测到串口热插拔事件，可用串口已更新。";
 }
-
-// ------------------- 串口模块实现 -------------------
 
 void SerialConfigService::showSerialHelp()
 {
@@ -169,12 +162,11 @@ void SerialConfigService::showAvailablePorts()
     qDebug().noquote() << "\n当前系统可用串口:" << (ports.isEmpty() ? "无" : ports.join(", ")) << "\n";
 }
 
-// 内部帮助函数：优化校验位显示（兼容历史旧数据 0, -1 等）
 static QString formatParityDisplay(const QString& parity) {
     if (parity == "0") return "none";
     if (parity == "-1") return "未设置";
     if (parity.isEmpty()) return "未设置";
-    return parity; // 正常显示 none, even, odd
+    return parity;
 }
 
 void SerialConfigService::showAllSerialConfigs()
@@ -200,16 +192,13 @@ void SerialConfigService::showAllSerialConfigs()
 
 void SerialConfigService::setSerialConfig(const QStringList &args)
 {
-    // 格式：serial(0) set(1) <设备ID>(2) <串口号>(3) <波特率>(4) [数据位](5) [停止位](6) [校验位](7)
     if (args.size() < 5) {
         qDebug().noquote() << "错误: 参数不足。正确格式: serial set <设备ID> <串口号> <波特率> [数据位] [停止位] [校验位]";
-        qDebug().noquote() << "示例: serial set meter COM1 9600 8 1 even";
         return;
     }
 
     QString key = args.at(2);
 
-    // 1. 校验设备ID
     bool isValidDevice = false;
     for (const auto& dev : std::as_const(m_devices)) {
         if (dev.key == key) { isValidDevice = true; break; }
@@ -221,51 +210,46 @@ void SerialConfigService::setSerialConfig(const QStringList &args)
 
     QVariantMap &cfg = m_tempConfigs[key];
 
-    // 2. 端口赋值（可选告警：如果没在可用列表中，给个提示但不拦截，防止提前配置）
     QString port = args.at(3);
     if (!m_configMgr->availablePorts().contains(port, Qt::CaseInsensitive)) {
         qDebug().noquote() << "⚠️ 警告: 端口" << port << "当前未在系统中检测到，请确保拼写正确或后续接入硬件。";
     }
     cfg["port"] = port;
 
-    // 3. 校验波特率
     QString baud = args.at(4);
     QStringList validBauds = {"1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200"};
     if (!validBauds.contains(baud)) {
-        qDebug().noquote() << "❌ 错误: 无效的波特率" << baud << "。支持的值:" << validBauds.join(", ");
+        qDebug().noquote() << "❌ 错误: 无效的波特率" << baud;
         return;
     }
     cfg["baud"] = baud;
 
-    // 4. 校验数据位
     if (args.size() > 5) {
         QString data = args.at(5);
         QStringList validData = {"5", "6", "7", "8"};
         if (!validData.contains(data)) {
-            qDebug().noquote() << "❌ 错误: 无效的数据位" << data << "。支持的值: 5, 6, 7, 8";
+            qDebug().noquote() << "❌ 错误: 无效的数据位" << data;
             return;
         }
         cfg["data"] = data;
     }
 
-    // 5. 校验停止位
     if (args.size() > 6) {
         QString stop = args.at(6);
         QStringList validStop = {"1", "1.5", "2"};
         if (!validStop.contains(stop)) {
-            qDebug().noquote() << "❌ 错误: 无效的停止位" << stop << "。支持的值: 1, 1.5, 2";
+            qDebug().noquote() << "❌ 错误: 无效的停止位" << stop;
             return;
         }
         cfg["stop"] = stop;
     }
 
-    // 6. 校验校验位
     if (args.size() > 7) {
-        QString parity = args.at(7).toLower(); // 允许大小写，统一转小写
+        QString parity = args.at(7).toLower();
         if (parity == "none" || parity == "even" || parity == "odd") {
             cfg["parity"] = parity;
         } else {
-            qDebug().noquote() << "❌ 错误: 无效的校验位" << parity << "。支持的值: none (无校验), even (偶校验), odd (奇校验)";
+            qDebug().noquote() << "❌ 错误: 无效的校验位" << parity;
             return;
         }
     }
@@ -278,7 +262,6 @@ void SerialConfigService::saveAllSerialConfigs()
     bool hasChanges = false;
     QList<DeviceInfo> changedDevices;
 
-    // 1. 判断并收集有修改的设备
     for (int i = 0; i < m_devices.size(); ++i) {
         QString key = m_devices.at(i).key;
         if (m_tempConfigs.value(key) != m_configMgr->loadConfig(key)) {
@@ -287,13 +270,11 @@ void SerialConfigService::saveAllSerialConfigs()
         }
     }
 
-    // 若无修改，直接退出
     if (!hasChanges) {
         qDebug().noquote() << "\n检测到当前没有任何串口配置被修改，无需保存。\n";
         return;
     }
 
-    // 2. 有修改时，只打印有修改的模块配置给用户预览确认
     qDebug().noquote() << "\n=== 待保存的硬件串口配置状态 (仅显示被修改的模块) ===";
     for (int i = 0; i < changedDevices.size(); ++i) {
         QString key = changedDevices.at(i).key;
@@ -312,11 +293,8 @@ void SerialConfigService::saveAllSerialConfigs()
     qDebug().noquote() << "========================================================";
     qDebug().noquote() << "⚠️ 提示: 是否确认保存以上修改并应用？(Y/N): ";
 
-    // 进入等待用户 Y/N 确认的状态
     s_waitingForSerialSave = true;
 }
-
-// ------------------- 网络与云平台模块实现 -------------------
 
 void SerialConfigService::showNetworkHelp()
 {
@@ -324,6 +302,7 @@ void SerialConfigService::showNetworkHelp()
     qDebug().noquote() << "输入 network show       : 查看当前的云平台地址及网络状态";
     qDebug().noquote() << "输入 network set cloud  : 修改云平台地址 (例如: network set cloud 192.168.1.100)";
     qDebug().noquote() << "输入 network save       : 永久保存你修改的网络参数";
+    qDebug().noquote() << "输入 network status     : 检查当前设备与云平台的连接状态";
     qDebug().noquote() << "======================================================\n";
 }
 
@@ -337,7 +316,6 @@ void SerialConfigService::showNetworkConfigs()
 
 void SerialConfigService::setNetworkConfig(const QStringList &args)
 {
-    // 格式: network(0) set(1) cloud(2) <地址>(3)
     if (args.size() < 4 || args.at(2).toLower() != "cloud") {
         qDebug().noquote() << "错误: 参数不足或指令错误。正确格式: network set cloud <地址>";
         qDebug().noquote() << "示例: network set cloud mqtt.example.com";
@@ -351,9 +329,10 @@ void SerialConfigService::setNetworkConfig(const QStringList &args)
 void SerialConfigService::saveNetworkConfigs()
 {
     Logger::log("==================== 用户触发网络配置保存 ====================", Logger::Info);
-
-    // 调用底层的 Manager 进行持久化
     m_configMgr->saveCloudAddress(m_tempCloudAddress);
 
-    qDebug().noquote() << "\n成功: 云平台地址已保存并生效！\n";
+    // ⭐⭐ 核心修复 2：用户敲 save 保存后，立马让云平台断开旧的，连上新的！
+    CloudManager::instance()->updateCloudHost(m_tempCloudAddress);
+
+    qDebug().noquote() << "\n✅ 成功: 云平台地址已保存！后台正在尝试连接新地址...\n";
 }

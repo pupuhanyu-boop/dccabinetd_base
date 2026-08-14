@@ -25,6 +25,7 @@ add_executable(dccabinetd
   src/utils/Logger.h src/utils/Logger.cpp
   src/hardware/PowerService.h src/hardware/PowerService.cpp
   src/hardware/SingleLightControl.h src/hardware/SingleLightControl.cpp
+  src/hardware/LightTransmitterService.h src/hardware/LightTransmitterService.cpp
 )
 
 # ==========================================================

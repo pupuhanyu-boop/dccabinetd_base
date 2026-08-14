@@ -1,53 +1,88 @@
 #include <QCoreApplication>
 #include <QDebug>
-#include <iostream>
-#include <string>
 #include <QStringList>
-#include <QtGlobal> // 引入 Qt 全局宏定义
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QMetaType>
+#include <iostream>
 
-// 根据不同的操作系统引入不同的头文件
-#ifdef Q_OS_WIN
-#include <thread>
-#include <QMetaObject>
-#else
-#include <QSocketNotifier>
-#endif
+#include "Logger.h" // ⭐ 新增：引入你自己的工业级日志系统
+#include "CloudManager.h" // ⭐ 新增：引入云端管理器，用于启动连接
 
-// 推荐直接使用文件名（前提是已经在 CMake 中配置好了 target_include_directories）
 #include "SerialConfigService.h"
 #include "MeterService.h"
 #include "PowerService.h"
-#include "SingleLightControl.h" // ⭐ 引入刚刚创建的单灯控制模块
+#include "SingleLightControl.h"
+
+// 全局指针，用于将 qDebug 的内容重定向到当前连接的客户端套接字
+QLocalSocket* g_currentClient = nullptr;
+
+// 自定义消息处理函数：拦截 qDebug/qWarning 等输出
+void customMessageHandler(QtMsgType type, const QMessageLogContext &context, const QString &msg)
+{
+    // 1. 发给客户端终端（用于 dccmd 实时查看终端交互）
+    if (g_currentClient && g_currentClient->isOpen()) {
+        g_currentClient->write((msg + "\n").toUtf8());
+        g_currentClient->flush();
+    }
+
+    // 2. 将 Qt 的底层消息级别映射到你自定义的 Logger 等级
+    Logger::LogLevel myLevel;
+    switch (type) {
+    case QtDebugMsg:
+    case QtInfoMsg:
+        myLevel = Logger::Info;
+        break;
+    case QtWarningMsg:
+        myLevel = Logger::Warning;
+        break;
+    case QtCriticalMsg:
+    case QtFatalMsg:
+        myLevel = Logger::Error;
+        break;
+    default:
+        myLevel = Logger::Info;
+        break;
+    }
+
+    // 3. 写入工业级日志文件（自动享受 200MB 截断、14天清理、加时间戳等所有高级特性）
+    Logger::log(msg, myLevel);
+}
 
 int main(int argc, char *argv[])
 {
     QCoreApplication a(argc, argv);
 
-    // 实例化后台服务
+    // 解决跨线程信号槽调用时的 Cannot queue arguments 警告
+    qRegisterMetaType<QList<int>>("QList<int>");
+
+    // 1. 安装自定义的日志拦截器 (全局接管 Qt 打印)
+    qInstallMessageHandler(customMessageHandler);
+
     SerialConfigService configService;
     MeterService meterService;
     PowerService powerService;
-
-    // ⭐ 直接实例化单灯控制类 (默认初始化为 1 号模块)
     SingleLightControl lightControl(SingleLightControl::Module_Light1);
 
-    // ==========================================================
-    // 核心命令处理逻辑 (提取为公共函数，方便不同平台复用)
-    // ==========================================================
+    // =====================================
+    // ⭐ 新增：让云平台真正开始拨号连接！
+    // =====================================
+    CloudManager::instance()->startConnection();
+
+    // 2. 核心命令处理逻辑
     auto handleCommand = [&](const QString &cmdLine) {
         QString trimmedCmdLine = cmdLine.trimmed();
         if (trimmedCmdLine.isEmpty()) return;
 
-        // 提取第一个单词作为主命令 (转为小写)
         QStringList parts = trimmedCmdLine.split(" ", Qt::SkipEmptyParts);
         QString cmd = parts.first().toLower();
 
-        // 1. 全局退出指令
+        // (1) 全局退出指令
         if (cmd == "quit" || cmd == "exit") {
             qDebug() << "正在安全退出系统...";
             a.quit();
         }
-        // 2. 全局帮助指令 (⭐ 修复：严格匹配仅输入 help)
+        // (2) 全局帮助指令
         else if (trimmedCmdLine.toLower() == "help" || trimmedCmdLine == "?") {
             qDebug().noquote() << "\n================ 直流柜纯后台控制系统 ================";
             qDebug().noquote() << "欢迎使用！请输入以下指令查看具体模块的操作指南：";
@@ -56,13 +91,13 @@ int main(int argc, char *argv[])
             qDebug().noquote() << "  help network  --- 查看【网络与IP】设置指令";
             qDebug().noquote() << "  help meter    --- 查看【电表监控】相关指令";
             qDebug().noquote() << "  help power    --- 查看【电源控制】相关指令";
-            qDebug().noquote() << "  help light    --- 查看【单灯控制】相关指令"; // ⭐ 单灯模块提示
+            qDebug().noquote() << "  help light    --- 查看【单灯控制】相关指令";
             qDebug().noquote() << "  help device   --- 查看【其他硬件控制】相关指令 (规划中)";
             qDebug().noquote() << "";
             qDebug().noquote() << "提示: 直接输入 exit 退出系统。";
             qDebug().noquote() << "======================================================\n";
         }
-        // ⭐ 修复：在这里拦截 help light 指令
+        // (3) 单灯控制帮助
         else if (trimmedCmdLine.toLower() == "help light") {
             qDebug().noquote() << "\n--- 单灯控制指令说明 ---";
             qDebug().noquote() << "light add <mac>                  : 添加设备";
@@ -72,17 +107,11 @@ int main(int argc, char *argv[])
             qDebug().noquote() << "light net                        : 触发组网检索";
             qDebug().noquote() << "------------------------\n";
         }
-        // 3. 模块指令分发：将完整命令传递给各个子服务 (路由)
-        else if (configService.processCommand(trimmedCmdLine)) {
-            // 如果 SerialConfigService 成功处理了，这里不需要做任何事
-        }
-        else if (meterService.processCommand(trimmedCmdLine)) {
-            // 如果 MeterService 成功处理了，这里不需要做任何事
-        }
-        else if (powerService.processCommand(trimmedCmdLine)) {
-            // 如果 PowerService 成功处理了，这里不需要做任何事
-        }
-        // ⭐ 单灯控制核心指令分发
+        // (4) 模块指令分发
+        else if (configService.processCommand(trimmedCmdLine)) {}
+        else if (meterService.processCommand(trimmedCmdLine)) {}
+        else if (powerService.processCommand(trimmedCmdLine)) {}
+        // (5) 单灯控制核心指令分发
         else if (cmd == "light") {
             if (parts.size() >= 3 && parts[1].toLower() == "add") {
                 lightControl.cmdAddDevice(parts[2]);
@@ -103,43 +132,41 @@ int main(int argc, char *argv[])
                 qDebug() << "❌ 单灯指令格式错误，请输入 'help light' 查看帮助。";
             }
         }
-        // 4. 未知指令处理
         else {
             qDebug().noquote() << "未知命令: " << trimmedCmdLine;
             qDebug().noquote() << "请输入 'help' 或 '?' 查看系统支持的指令目录。";
         }
     };
 
-    // ==========================================================
-    // 跨平台终端输入监听实现
-    // ==========================================================
-#ifdef Q_OS_WIN
-    // 【Windows 环境】开辟标准 C++ 后台线程死等键盘输入
-    std::thread([&]() {
-        std::string line;
-        while (std::getline(std::cin, line)) {
-            QString cmdLine = QString::fromStdString(line).trimmed();
-            if (!cmdLine.isEmpty()) {
-                // 跨线程安全调用：将拿到的命令丢回 Qt 主线程去执行，防止崩溃
-                QMetaObject::invokeMethod(&a, [&, cmdLine]() {
-                    handleCommand(cmdLine);
-                });
-            }
-        }
-    }).detach();
-#else
-    // 【Linux/工控机环境】使用高效的 QSocketNotifier 监听标准输入(0)
-    QSocketNotifier *notifier = new QSocketNotifier(qintptr(0), QSocketNotifier::Read, &a);
-    QObject::connect(notifier, &QSocketNotifier::activated, [&]() {
-        std::string line;
-        std::getline(std::cin, line);
-        QString cmdLine = QString::fromStdString(line).trimmed();
-        handleCommand(cmdLine);
+    // 3. 建立本地 IPC 服务器监听
+    QLocalServer server;
+    const QString serverName = "DcCabinetDaemon";
+    QLocalServer::removeServer(serverName);
+
+    if (!server.listen(serverName)) {
+        qCritical() << "后台服务启动失败, 端口被占用或权限不足:" << server.errorString();
+        return -1;
+    }
+
+    // 4. 处理客户端发来的连接
+    QObject::connect(&server, &QLocalServer::newConnection, [&]() {
+        QLocalSocket* clientSocket = server.nextPendingConnection();
+
+        QObject::connect(clientSocket, &QLocalSocket::readyRead, [&, clientSocket]() {
+            g_currentClient = clientSocket;
+            QString cmdLine = QString::fromUtf8(clientSocket->readAll());
+
+            handleCommand(cmdLine);
+
+            clientSocket->flush();
+            clientSocket->disconnectFromServer();
+            g_currentClient = nullptr;
+        });
+
+        QObject::connect(clientSocket, &QLocalSocket::disconnected, clientSocket, &QLocalSocket::deleteLater);
     });
-#endif
 
-    qDebug().noquote() << "后端系统已启动并进入守护模式。输入 'help' 查看操作指南。";
+    qDebug().noquote() << "后台守护进程已启动，IPC名称:" << serverName;
 
-    // 进入 Qt 的主事件循环
     return a.exec();
 }

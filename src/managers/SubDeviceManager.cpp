@@ -191,6 +191,24 @@ void SubDeviceManager::replyPropertySet(const QString &productKey, const QString
     m_mqttClient->publish(topicStr, data);
 }
 
+// ⭐ 新增：回复平台区域控制(广播)指令
+void SubDeviceManager::replyAreaControl(const QString &msgId, int code) {
+    if (!m_mqttClient || m_mqttClient->state() != QMqttClient::Connected) {
+        return;
+    }
+
+    // 注意：这里的回复 Topic 是发给网关自己的
+    QString topicStr = QString("/sys/%1/%2/s/service/areaControl_reply").arg(m_gatewayPk, m_gatewayDn);
+    QJsonObject payload;
+    payload["id"] = msgId;
+    payload["method"] = "thing.service.areaControl_reply";
+    payload["code"] = code;
+    payload["data"] = QJsonObject();
+
+    QByteArray data = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+    m_mqttClient->publish(topicStr, data);
+}
+
 void SubDeviceManager::postPropertyEvent(const QString &deviceId, const QString &type, const QJsonObject &properties) {
     if (!m_mqttClient || m_mqttClient->state() != QMqttClient::Connected) {
         return;
@@ -282,5 +300,24 @@ void SubDeviceManager::handleMqttMessage(const QByteArray &message, const QMqttT
         } else {
             Logger::log(QString("[链路追踪-异常] 属性下发的 Topic 格式层级不够，无法解析: %1").arg(topicStr), Logger::Error);
         }
+    }
+    // =====================================================================
+    // 5. ⭐ 新增：处理区域控制/广播指令 (areaControl)
+    // =====================================================================
+    else if (method == "thing.service.areaControl") {
+        QJsonObject params = data["params"].toObject();
+
+        // 🌟 打印醒目的日志方便调试
+        Logger::log(QString("\n"
+                            "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
+                            "┃ 📢📢📢 【收到平台下发广播控制指令(areaControl)】 📢📢📢 \n"
+                            "┣━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┫\n"
+                            "┃ 👉 Topic:   %1\n"
+                            "┃ 👉 Payload: %2\n"
+                            "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n")
+                        .arg(topicStr, QString::fromUtf8(message)), Logger::Info);
+
+        // 发送信号给上层单灯控制模块进行处理
+        emit areaControlRequested(params, msgId);
     }
 }

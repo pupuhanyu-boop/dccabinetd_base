@@ -36,6 +36,9 @@ public:
     // 发送属性设置响应（回复云平台的属性下发指令）
     void replyPropertySet(const QString &productKey, const QString &deviceName, const QString &msgId, int code = 0);
 
+    // ⭐ 新增：发送区域控制响应（回复云平台的广播控制指令）
+    void replyAreaControl(const QString &msgId, int code = 0);
+
     // 发送属性上报（向云端上报设备数据）
     void postPropertyEvent(const QString &deviceId, const QString &type, const QJsonObject &properties);
 
@@ -47,6 +50,9 @@ signals:
 
     // 云端下发属性设置指令时触发
     void propertySetRequested(const QString &productKey, const QString &deviceName, const QJsonObject &params, const QString &msgId);
+
+    // ⭐ 新增：云端下发区域/广播控制指令时触发
+    void areaControlRequested(const QJsonObject &params, const QString &msgId);
 
 public slots:
     // 处理从云平台收到的 MQTT 消息
